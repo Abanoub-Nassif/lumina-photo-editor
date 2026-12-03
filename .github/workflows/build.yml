@@ -20,7 +20,18 @@ jobs:
           cache: true
       - run: flutter pub get
       - run: flutter analyze --no-fatal-infos
-      - run: flutter build apk --release
+      - name: Build APK
+        id: build
+        continue-on-error: true
+        run: flutter build apk --release 2>&1 | tee /tmp/build.log; exit ${PIPESTATUS[0]}
+      - name: Push build log on failure
+        if: steps.build.outcome == 'failure'
+        run: |
+          mkdir /tmp/bl && cd /tmp/bl && git init -q -b buildlog
+          grep -v '^\s*$' /tmp/build.log | tail -120 > log.txt
+          git add log.txt && git -c user.name=ci -c user.email=ci@x commit -qm log
+          git push -f https://x-access-token:${{ github.token }}@github.com/${{ github.repository }} buildlog
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: lumina-apk
