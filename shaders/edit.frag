@@ -59,7 +59,9 @@ uniform vec3 uSpot2;
 uniform vec3 uSpot3;
 uniform vec3 uSpot4;
 uniform vec3 uSpot5;
+uniform float uCurveOn;
 uniform sampler2D uTex;
+uniform sampler2D uCurve;
 
 out vec4 fragColor;
 
@@ -211,6 +213,14 @@ void main() {
   // contrast
   c = contrastS(c, uContrast / 100.0);
   c = clamp(c, 0.0, 1.0);
+
+  // tone curve (master)
+  if (uCurveOn > 0.5) {
+    c = vec3(
+      texture(uCurve, vec2(c.r * 0.99609375 + 0.001953125, 0.5)).r,
+      texture(uCurve, vec2(c.g * 0.99609375 + 0.001953125, 0.5)).r,
+      texture(uCurve, vec2(c.b * 0.99609375 + 0.001953125, 0.5)).r);
+  }
 
   // HSL
   c = hslAdj(c, uH0, uH1, uH2, uH3, uH4, uH5, uH6, uH7);

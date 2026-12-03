@@ -73,6 +73,19 @@ const maskParams = [
   Param('mSat', 'Saturation', -100, 100, 0),
   Param('mTemp', 'Temp', -100, 100, 0),
 ];
+const cropParams = [
+  Param('cropL', 'Crop L', 0, 1, 0, 0.001),
+  Param('cropT', 'Crop T', 0, 1, 0, 0.001),
+  Param('cropR', 'Crop R', 0, 1, 1, 0.001),
+  Param('cropB', 'Crop B', 0, 1, 1, 0.001),
+];
+const curveParams = [
+  Param('curve0', 'Curve 0', 0, 1, 0, 0.001),
+  Param('curve1', 'Curve 1', 0, 1, 0.25, 0.001),
+  Param('curve2', 'Curve 2', 0, 1, 0.5, 0.001),
+  Param('curve3', 'Curve 3', 0, 1, 0.75, 0.001),
+  Param('curve4', 'Curve 4', 0, 1, 1, 0.001),
+];
 const healParams = [Param('spotSize', 'Size', 2, 15, 6)];
 
 const hslBands = ['Red', 'Orange', 'Yellow', 'Green', 'Aqua', 'Blue', 'Purple', 'Magenta'];
@@ -84,6 +97,7 @@ const hslColors = [
 List<Param> get allParams => [
       ...lightParams, ...colorParams, ...effectsParams, ...detailParams,
       ...opticsParams, ...gradeParams, ...geoParams, ...maskParams, ...healParams,
+      ...cropParams, ...curveParams,
     ];
 
 class Edit {

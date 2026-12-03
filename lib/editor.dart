@@ -19,6 +19,7 @@ const tools = [
   Tool('presets', 'Presets', Icons.auto_awesome_outlined),
   Tool('crop', 'Crop', Icons.crop_rotate),
   Tool('light', 'Light', Icons.wb_sunny_outlined),
+  Tool('curve', 'Curve', Icons.show_chart),
   Tool('color', 'Color', Icons.palette_outlined),
   Tool('effects', 'Effects', Icons.blur_on),
   Tool('detail', 'Detail', Icons.change_history),
@@ -63,7 +64,8 @@ class _EditorPageState extends State<EditorPage> {
       if (widget.demoTool == 'masking') {
         edit.v.addAll({'maskType': 1, 'mExp': 0.6, 'mSat': 20, 'maskAngle': 90, 'maskY': 45});
       }
-      if (widget.demoTool == 'crop') edit.v.addAll({'aspect': 3, 'straighten': 4});
+      if (widget.demoTool == 'crop') edit.v.addAll({'aspect': 4, 'straighten': 4, 'cropL': 0.08, 'cropT': 0.16, 'cropR': 0.92, 'cropB': 0.84});
+      if (widget.demoTool == 'curve') edit.v.addAll({'curve1': 0.18, 'curve3': 0.84});
     }
     _load();
   }
@@ -261,13 +263,143 @@ class _EditorPageState extends State<EditorPage> {
 
   static Edit? clipboard;
 
+  int _cropMode = 0;
+  Offset _dragFrom = Offset.zero;
+  Rect _cropRect0 = Rect.zero;
+  double _pw = 1, _ph = 1;
+
+  Rect get cropRect => Rect.fromLTRB(edit.get('cropL'), edit.get('cropT'), edit.get('cropR'), edit.get('cropB'));
+
+  Size _rotDims() {
+    final w = src!.width.toDouble(), h = src!.height.toDouble();
+    return edit.get('rot').toInt().isOdd ? Size(h, w) : Size(w, h);
+  }
+
+  void _setCrop(Rect r) {
+    edit.set('cropL', r.left);
+    edit.set('cropT', r.top);
+    edit.set('cropR', r.right);
+    edit.set('cropB', r.bottom);
+    setState(() {});
+  }
+
+  void _resetCropRect() {
+    for (final k in ['cropL', 'cropT', 'cropR', 'cropB', 'aspect']) {
+      edit.v.remove(k);
+    }
+  }
+
+  int _hit(Offset p) {
+    final r = cropRect;
+    final l = r.left * _pw, t = r.top * _ph, rr = r.right * _pw, b = r.bottom * _ph;
+    const ct = 40.0, et = 28.0;
+    final nl = (p.dx - l).abs() < ct, nr = (p.dx - rr).abs() < ct;
+    final nt = (p.dy - t).abs() < ct, nb = (p.dy - b).abs() < ct;
+    if (nl && nt) return 2;
+    if (nr && nt) return 3;
+    if (nl && nb) return 4;
+    if (nr && nb) return 5;
+    final inX = p.dx > l && p.dx < rr, inY = p.dy > t && p.dy < b;
+    if (inY && (p.dx - l).abs() < et) return 6;
+    if (inX && (p.dy - t).abs() < et) return 7;
+    if (inY && (p.dx - rr).abs() < et) return 8;
+    if (inX && (p.dy - b).abs() < et) return 9;
+    if (inX && inY) return 1;
+    return 0;
+  }
+
+  void _dragCrop(Offset p) {
+    if (_cropMode == 0 || src == null) return;
+    final r0 = _cropRect0;
+    final dx = (p.dx - _dragFrom.dx) / _pw, dy = (p.dy - _dragFrom.dy) / _ph;
+    const mn = 0.08;
+    double l = r0.left, t = r0.top, r = r0.right, b = r0.bottom;
+    final rd = _rotDims();
+    final ai = edit.get('aspect').toInt();
+    final lock = aspectRatioFor(ai, rd.width, rd.height);
+    if (_cropMode == 1) {
+      final w = r - l, h = b - t;
+      l = (l + dx).clamp(0.0, 1 - w);
+      t = (t + dy).clamp(0.0, 1 - h);
+      r = l + w;
+      b = t + h;
+    } else if (_cropMode >= 6) {
+      if (_cropMode == 6) l = (l + dx).clamp(0.0, r - mn);
+      if (_cropMode == 7) t = (t + dy).clamp(0.0, b - mn);
+      if (_cropMode == 8) r = (r + dx).clamp(l + mn, 1.0);
+      if (_cropMode == 9) b = (b + dy).clamp(t + mn, 1.0);
+      if (ai != 0) edit.set('aspect', 0);
+    } else {
+      final leftSide = _cropMode == 2 || _cropMode == 4, topSide = _cropMode == 2 || _cropMode == 3;
+      if (leftSide) {
+        l = (l + dx).clamp(0.0, r - mn);
+      } else {
+        r = (r + dx).clamp(l + mn, 1.0);
+      }
+      if (topSide) {
+        t = (t + dy).clamp(0.0, b - mn);
+      } else {
+        b = (b + dy).clamp(t + mn, 1.0);
+      }
+      if (lock != null) {
+        final wpx = (r - l) * rd.width;
+        var nh = wpx / lock / rd.height;
+        if (topSide) {
+          t = b - nh;
+          if (t < 0) {
+            t = 0;
+            nh = b;
+          }
+        } else {
+          b = t + nh;
+          if (b > 1) {
+            b = 1;
+            nh = 1 - t;
+          }
+        }
+        final nw = nh * rd.height * lock / rd.width;
+        if (leftSide) {
+          l = r - nw;
+        } else {
+          r = l + nw;
+        }
+      }
+    }
+    _setCrop(Rect.fromLTRB(l, t, r, b));
+  }
+
+  void _applyAspect(int i) {
+    _begin();
+    final rd = _rotDims();
+    final ratio = aspectRatioFor(i, rd.width, rd.height);
+    if (ratio == null) {
+      edit.set('aspect', 0);
+    } else {
+      double w, h;
+      if (rd.width / rd.height > ratio) {
+        h = 1;
+        w = rd.height * ratio / rd.width;
+      } else {
+        w = 1;
+        h = rd.width / ratio / rd.height;
+      }
+      edit.set('aspect', i.toDouble());
+      edit.set('cropL', (1 - w) / 2);
+      edit.set('cropR', (1 + w) / 2);
+      edit.set('cropT', (1 - h) / 2);
+      edit.set('cropB', (1 + h) / 2);
+    }
+    _end();
+  }
+
   bool get ignoreGeo => tool.id == 'healing' || tool.id == 'masking';
 
   Widget photoArea() {
     if (processed == null || src == null) {
       return const ColoredBox(color: C.canvas, child: Center(child: CircularProgressIndicator(strokeWidth: 2)));
     }
-    final geo = ignoreGeo ? Geo(0, false, 0, 1, null) : Geo.of(edit);
+    final geo = ignoreGeo ? Geo(0, false, 0, 1) : (tool.id == 'crop' ? Geo.of(edit).uncropped() : Geo.of(edit));
+    final cropping = tool.id == 'crop';
     final show = compare ? src! : processed!;
     final o = geo.outSize(src!.width.toDouble(), src!.height.toDouble());
     return Container(
@@ -275,12 +407,18 @@ class _EditorPageState extends State<EditorPage> {
       child: LayoutBuilder(builder: (context, cons) {
         final k = math.min(cons.maxWidth / o.width, cons.maxHeight / o.height) * 0.98;
         final w = o.width * k, h = o.height * k;
+        _pw = w;
+        _ph = h;
         return Center(
           child: InteractiveViewer(
             minScale: 1, maxScale: 8, clipBehavior: Clip.none,
+            panEnabled: !cropping, scaleEnabled: !cropping,
             child: SizedBox(
               width: w, height: h,
               child: GestureDetector(
+                onPanStart: cropping ? (d) { _cropMode = _hit(d.localPosition); _dragFrom = d.localPosition; _cropRect0 = cropRect; if (_cropMode != 0) _begin(); } : null,
+                onPanUpdate: cropping ? (d) { if (_cropMode != 0) _dragCrop(d.localPosition); } : null,
+                onPanEnd: cropping ? (_) { if (_cropMode != 0) _end(); _cropMode = 0; } : null,
                 onTapUp: tool.id == 'healing'
                     ? (d) {
                         if (edit.spots.length >= 6) {
@@ -372,6 +510,7 @@ class _EditorPageState extends State<EditorPage> {
   List<Param> panelParams() {
     switch (tool.id) {
       case 'light': return lightParams;
+      case 'curve': return curveParams;
       case 'color': return colorParams;
       case 'effects': return effectsParams;
       case 'detail': return detailParams;
@@ -385,7 +524,7 @@ class _EditorPageState extends State<EditorPage> {
   void _resetPanel() {
     _begin();
     if (tool.id == 'crop') {
-      for (final k in ['rot', 'flipH', 'aspect', 'straighten', 'zoom']) {
+      for (final k in ['rot', 'flipH', 'aspect', 'straighten', 'zoom', 'cropL', 'cropT', 'cropR', 'cropB']) {
         edit.v.remove(k);
       }
     } else if (tool.id == 'masking') {
@@ -434,6 +573,7 @@ class _EditorPageState extends State<EditorPage> {
     switch (tool.id) {
       case 'presets': return presetsPanel();
       case 'crop': return cropPanel();
+      case 'curve': return curvePanel();
       case 'color': return colorPanel();
       case 'healing': return healPanel();
       case 'masking': return maskPanel();
@@ -456,7 +596,7 @@ class _EditorPageState extends State<EditorPage> {
     }
   }
 
-  static const geoKeys = ['rot', 'flipH', 'aspect', 'straighten', 'zoom', 'distort', 'lensVig'];
+  static const geoKeys = ['rot', 'flipH', 'aspect', 'straighten', 'zoom', 'distort', 'lensVig', 'cropL', 'cropT', 'cropR', 'cropB'];
 
   Widget presetsPanel() {
     if (presetThumbs.isEmpty) WidgetsBinding.instance.addPostFrameCallback((_) => _loadPresetThumbs());
@@ -494,6 +634,44 @@ class _EditorPageState extends State<EditorPage> {
     );
   }
 
+  // curve
+  Widget curvePanel() {
+    final ys = [for (var i = 0; i < 5; i++) edit.get('curve$i')];
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        child: AspectRatio(
+          aspectRatio: 1,
+          child: LayoutBuilder(builder: (context, cons) {
+            final sz = cons.maxWidth;
+            int pick = 0;
+            return GestureDetector(
+              onDoubleTap: () {
+                _begin();
+                for (var i = 0; i < 5; i++) {
+                  edit.v.remove('curve$i');
+                }
+                _end();
+                _render();
+              },
+              onPanStart: (d) {
+                final x = (d.localPosition.dx / sz).clamp(0.0, 1.0);
+                pick = (x * 4).round();
+                _begin();
+              },
+              onPanUpdate: (d) {
+                final y = (1 - d.localPosition.dy / sz).clamp(0.0, 1.0);
+                _set('curve$pick', y);
+              },
+              onPanEnd: (_) => _end(),
+              child: CustomPaint(painter: CurvePainter(ys), size: Size.square(sz)),
+            );
+          }),
+        ),
+      ),
+    );
+  }
+
   // crop
   Widget cropPanel() {
     final ai = edit.get('aspect').toInt();
@@ -510,11 +688,7 @@ class _EditorPageState extends State<EditorPage> {
                 child: ChoiceChip(
                   label: Text(aspectLabels[i], style: const TextStyle(fontSize: 13)),
                   selected: ai == i,
-                  onSelected: (_) {
-                    _begin();
-                    edit.set('aspect', i.toDouble());
-                    _end();
-                  },
+                  onSelected: (_) => _applyAspect(i),
                   backgroundColor: C.surface, selectedColor: const Color(0x553D8BFF),
                   side: const BorderSide(color: C.stroke), visualDensity: VisualDensity.compact,
                 ),
@@ -526,11 +700,13 @@ class _EditorPageState extends State<EditorPage> {
         _iconBtn(Icons.rotate_90_degrees_ccw, 'Rotate', () {
           _begin();
           edit.set('rot', (edit.get('rot') + 3) % 4);
+          _resetCropRect();
           _end();
         }),
         _iconBtn(Icons.flip, 'Flip', () {
           _begin();
           edit.set('flipH', edit.get('flipH') > 0.5 ? 0 : 1);
+          _resetCropRect();
           _end();
         }),
       ]),
@@ -686,11 +862,25 @@ class PhotoPainter extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1;
     if (tool == 'crop') {
+      final cr = Rect.fromLTRB(edit.get('cropL') * size.width, edit.get('cropT') * size.height,
+          edit.get('cropR') * size.width, edit.get('cropB') * size.height);
+      final dim = Paint()..color = Colors.black.withOpacity(0.62);
+      canvas.drawRect(Rect.fromLTRB(0, 0, size.width, cr.top), dim);
+      canvas.drawRect(Rect.fromLTRB(0, cr.bottom, size.width, size.height), dim);
+      canvas.drawRect(Rect.fromLTRB(0, cr.top, cr.left, cr.bottom), dim);
+      canvas.drawRect(Rect.fromLTRB(cr.right, cr.top, size.width, cr.bottom), dim);
       for (var i = 1; i < 3; i++) {
-        canvas.drawLine(Offset(size.width * i / 3, 0), Offset(size.width * i / 3, size.height), line);
-        canvas.drawLine(Offset(0, size.height * i / 3), Offset(size.width, size.height * i / 3), line);
+        canvas.drawLine(Offset(cr.left + cr.width * i / 3, cr.top), Offset(cr.left + cr.width * i / 3, cr.bottom), line);
+        canvas.drawLine(Offset(cr.left, cr.top + cr.height * i / 3), Offset(cr.right, cr.top + cr.height * i / 3), line);
       }
-      canvas.drawRect(Offset.zero & size, line..strokeWidth = 2);
+      canvas.drawRect(cr, Paint()..color = Colors.white..style = PaintingStyle.stroke..strokeWidth = 1.5);
+      final hp = Paint()..color = Colors.white..style = PaintingStyle.stroke..strokeWidth = 4..strokeCap = StrokeCap.square;
+      const a = 18.0;
+      for (final c in [cr.topLeft, cr.topRight, cr.bottomLeft, cr.bottomRight]) {
+        final sx = c.dx == cr.left ? 1.0 : -1.0, sy = c.dy == cr.top ? 1.0 : -1.0;
+        canvas.drawLine(c, c + Offset(a * sx, 0), hp);
+        canvas.drawLine(c, c + Offset(0, a * sy), hp);
+      }
     }
     if (tool == 'healing') {
       final r = edit.get('spotSize') / 100 * size.height;
@@ -845,4 +1035,39 @@ class HistPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(HistPainter o) => true;
+}
+
+class CurvePainter extends CustomPainter {
+  final List<double> ys;
+  CurvePainter(this.ys);
+  @override
+  void paint(Canvas canvas, Size size) {
+    final bg = Paint()..color = C.surface;
+    canvas.drawRRect(RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(6)), bg);
+    final grid = Paint()..color = C.stroke..strokeWidth = 1;
+    for (var i = 1; i < 4; i++) {
+      canvas.drawLine(Offset(size.width * i / 4, 0), Offset(size.width * i / 4, size.height), grid);
+      canvas.drawLine(Offset(0, size.height * i / 4), Offset(size.width, size.height * i / 4), grid);
+    }
+    canvas.drawLine(Offset(0, size.height), Offset(size.width, 0), Paint()..color = C.track..strokeWidth = 1);
+    final lut = curveLut(ys);
+    final path = Path();
+    for (var k = 0; k < 256; k++) {
+      final x = size.width * k / 255, y = size.height * (1 - lut[k]);
+      if (k == 0) {
+        path.moveTo(x, y);
+      } else {
+        path.lineTo(x, y);
+      }
+    }
+    canvas.drawPath(path, Paint()..color = Colors.white..style = PaintingStyle.stroke..strokeWidth = 2);
+    for (var i = 0; i < 5; i++) {
+      final c = Offset(size.width * i / 4, size.height * (1 - ys[i]));
+      canvas.drawCircle(c, 8, Paint()..color = C.accent);
+      canvas.drawCircle(c, 8, Paint()..color = Colors.white..style = PaintingStyle.stroke..strokeWidth = 1.5);
+    }
+  }
+
+  @override
+  bool shouldRepaint(CurvePainter o) => true;
 }
