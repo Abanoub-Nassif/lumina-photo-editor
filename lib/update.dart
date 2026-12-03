@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -12,9 +13,9 @@ import 'theme.dart';
 const _api = 'https://api.github.com/repos/Abanoub-Nassif/lumina-photo-editor/releases/latest';
 
 class ReleaseInfo {
-  final String tag, notes, url;
+  final String tag, notes, url, sha256;
   final int size;
-  ReleaseInfo(this.tag, this.notes, this.url, this.size);
+  ReleaseInfo(this.tag, this.notes, this.url, this.size, this.sha256);
   String get version => tag.startsWith('v') ? tag.substring(1) : tag;
 }
 
@@ -45,7 +46,9 @@ Future<ReleaseInfo?> fetchLatest() async {
     final name = (a['name'] ?? '') as String;
     final url = (a['browser_download_url'] ?? '') as String;
     if (name.endsWith('.apk') && url.startsWith('https://github.com/Abanoub-Nassif/lumina-photo-editor/')) {
-      return ReleaseInfo((j['tag_name'] ?? '') as String, (j['body'] ?? '') as String, url, (a['size'] ?? 0) as int);
+      final digest = ((a['digest'] ?? '') as String).toLowerCase();
+      final hash = digest.startsWith('sha256:') ? digest.substring(7) : '';
+      return ReleaseInfo((j['tag_name'] ?? '') as String, (j['body'] ?? '') as String, url, (a['size'] ?? 0) as int, hash);
     }
   }
   return null;
@@ -95,7 +98,23 @@ class _UpdatePageState extends State<UpdatePage> {
 
   Future<File> _target(ReleaseInfo r) async {
     final dir = await getApplicationSupportDirectory();
-    return File('${dir.path}/lumina-${r.version}.apk');
+    final keep = 'lumina-${r.version}.apk';
+    try {
+      await for (final e in dir.list()) {
+        final name = e.path.split('/').last;
+        if (e is File && name.startsWith('lumina-') && (name.endsWith('.apk') || name.endsWith('.part')) && name != keep) {
+          await e.delete();
+        }
+      }
+    } catch (_) {}
+    return File('${dir.path}/$keep');
+  }
+
+  Future<bool> _verified(File f, ReleaseInfo r) async {
+    if (r.sha256.length != 64 || r.size <= 0) return false;
+    if (await f.length() != r.size) return false;
+    final d = await sha256.bind(f.openRead()).first;
+    return d.toString() == r.sha256;
   }
 
   Future<void> _check() async {
@@ -104,7 +123,7 @@ class _UpdatePageState extends State<UpdatePage> {
       cur = await currentVersion();
       var r = await fetchLatest();
       if (widget.fakeLatest != null && kIsWeb) {
-        r = ReleaseInfo('v${widget.fakeLatest}', 'Faster previews, new presets and fixes.', r?.url ?? '', 50171024);
+        r = ReleaseInfo('v${widget.fakeLatest}', 'Faster previews, new presets and fixes.', r?.url ?? '', 50171024, r?.sha256 ?? '');
       }
       if (!mounted) return;
       if (r == null || !isNewer(r.version, cur)) {
@@ -117,11 +136,20 @@ class _UpdatePageState extends State<UpdatePage> {
       rel = r;
       if (!kIsWeb) {
         final f = await _target(r);
-        if (await f.exists() && await f.length() == r.size && r.size > 0) {
+        if (await f.exists() && await _verified(f, r)) {
           apkPath = f.path;
           if (mounted) setState(() => st = _St.ready);
           return;
         }
+      }
+      if (!kIsWeb && (r.sha256.length != 64 || r.size <= 0)) {
+        if (mounted) {
+          setState(() {
+            err = 'This update cannot be verified, so it was not offered. Try again later.';
+            st = _St.error;
+          });
+        }
+        return;
       }
       if (mounted) setState(() => st = _St.available);
     } catch (e) {
@@ -151,17 +179,18 @@ class _UpdatePageState extends State<UpdatePage> {
       var got = 0;
       final sink = part.openWrite();
       try {
-        await for (final chunk in resp.stream) {
+        await for (final chunk in resp.stream.timeout(const Duration(seconds: 30))) {
           sink.add(chunk);
           got += chunk.length;
+          if (got > r.size) throw Exception('too large');
           if (mounted && total > 0) setState(() => progress = got / total);
         }
       } finally {
         await sink.close();
       }
-      if (r.size > 0 && got != r.size) {
+      if (got != r.size || !await _verified(part, r)) {
         await part.delete();
-        throw Exception('size mismatch');
+        throw Exception('verification failed');
       }
       if (await f.exists()) await f.delete();
       await part.rename(f.path);
@@ -185,7 +214,17 @@ class _UpdatePageState extends State<UpdatePage> {
 
   Future<void> _install() async {
     final p = apkPath;
-    if (p == null) return;
+    final r = rel;
+    if (p == null || r == null) return;
+    if (!await _verified(File(p), r)) {
+      if (mounted) {
+        setState(() {
+          err = 'The downloaded file did not pass the safety check. Download it again.';
+          st = _St.error;
+        });
+      }
+      return;
+    }
     final res = await OpenFilex.open(p, type: 'application/vnd.android.package-archive');
     if (!mounted) return;
     if (res.type != ResultType.done) {

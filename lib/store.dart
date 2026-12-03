@@ -16,12 +16,21 @@ class Store extends ChangeNotifier {
 
   Future<void> load() async {
     _p = await SharedPreferences.getInstance();
+    var libOk = true;
     final raw = _p.getString('lib');
     if (raw != null) {
-      for (final j in jsonDecode(raw) as List) {
-        items.add(LibItem.fromJson(Map<String, dynamic>.from(j)));
+      try {
+        for (final j in jsonDecode(raw) as List) {
+          try {
+            items.add(LibItem.fromJson(Map<String, dynamic>.from(j)));
+          } catch (_) {}
+        }
+      } catch (_) {
+        libOk = false;
+        await _p.setString('lib_bad', raw);
       }
-    } else {
+    }
+    if (raw == null || !libOk) {
       for (var i = 1; i <= 6; i++) {
         items.add(LibItem('s$i', 'asset:assets/s$i.jpg', Edit()));
       }
@@ -32,9 +41,13 @@ class Store extends ChangeNotifier {
     if (up != null) {
       try {
         for (final j in jsonDecode(up) as List) {
-          userPresets.add(Preset.fromStore(Map<String, dynamic>.from(j)));
+          try {
+            userPresets.add(Preset.fromStore(Map<String, dynamic>.from(j)));
+          } catch (_) {}
         }
-      } catch (_) {}
+      } catch (_) {
+        await _p.setString('upresets_bad', up); // keep the unreadable copy, never overwrite it
+      }
     }
     notifyListeners();
   }
@@ -50,16 +63,22 @@ class Store extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<Preset> addPreset(String name, Map<String, double> v) async {
+  static const maxUserPresets = 150;
+  bool get presetsFull => userPresets.length >= maxUserPresets;
+
+  Future<Preset?> addPreset(String name, Map<String, double> v) async {
+    if (presetsFull) return null;
     final p = Preset(name, Map.of(v), id: DateTime.now().microsecondsSinceEpoch.toString());
     userPresets.add(p);
     await _savePresets();
     return p;
   }
 
-  Future<void> addImported(Preset p) async {
+  Future<bool> addImported(Preset p) async {
+    if (presetsFull) return false;
     userPresets.add(p);
     await _savePresets();
+    return true;
   }
 
   Future<void> removePreset(Preset p) async {

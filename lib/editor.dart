@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
 import 'main.dart' show store;
+import 'store.dart' show Store;
 import 'models.dart';
 import 'render.dart';
 import 'theme.dart';
@@ -680,7 +681,7 @@ class _EditorPageState extends State<EditorPage> {
         title: Text(title),
         content: TextField(
           controller: c, autofocus: true, maxLength: 40,
-          decoration: const InputDecoration(hintText: 'Preset name'),
+          decoration: const InputDecoration(hintText: 'Name'),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(d), child: const Text('Cancel')),
@@ -696,10 +697,24 @@ class _EditorPageState extends State<EditorPage> {
       _snack('Make some adjustments first, then save them as a preset');
       return;
     }
-    final name = await _askName('Save as preset');
-    if (name == null || name.isEmpty) return;
-    await store.addPreset(name, look);
-    _snack('Preset "$name" saved');
+    if (store.presetsFull) {
+      _snack('Preset limit reached (${Store.maxUserPresets}). Delete some first.');
+      return;
+    }
+    final name = await _askName('What do you want to name it?');
+    if (name == null || name.isEmpty || !mounted) return;
+    final saved = await store.addPreset(name, look);
+    if (saved == null || !mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (d) => AlertDialog(
+        backgroundColor: C.panel,
+        icon: const Icon(Icons.check_circle, color: C.accent, size: 44),
+        title: const Text('Preset saved'),
+        content: Text('"$name" is saved in your presets.', textAlign: TextAlign.center),
+        actions: [TextButton(onPressed: () => Navigator.pop(d), child: const Text('OK'))],
+      ),
+    );
     if (widget.scratch) {
       if (mounted) Navigator.pop(context);
       return;
@@ -792,11 +807,14 @@ class _EditorPageState extends State<EditorPage> {
 
   static const double _cPad = 22;
   double _cGrab = 0;
+  int _cPtr = -1;
+  Offset _cLastPos = Offset.zero;
   Widget curvePanel() {
     final ys = [for (var i = 0; i < 5; i++) edit.get('curve$i')];
     return Center(
       child: LayoutBuilder(builder: (context, cons) {
         final sz = math.min(math.min(cons.maxWidth, cons.maxHeight) - 2 * _cPad, 320.0);
+        if (!sz.isFinite || sz < 40) return const SizedBox.shrink();
         int pointFor(Offset p) {
           var best = 0;
           var bd = 1e9;
@@ -821,9 +839,9 @@ class _EditorPageState extends State<EditorPage> {
           child: Listener(
             behavior: HitTestBehavior.opaque,
             onPointerDown: (e) {
-              if (_cPick != -1) return;
+              if (_cPtr != -1) return;
               final now = DateTime.now();
-              if (now.difference(_cLast).inMilliseconds < 320) {
+              if (now.difference(_cLast).inMilliseconds < 320 && (e.localPosition - _cLastPos).distance < 36) {
                 _begin();
                 for (var i = 0; i < 5; i++) {
                   edit.v.remove('curve$i');
@@ -834,20 +852,26 @@ class _EditorPageState extends State<EditorPage> {
                 return;
               }
               _cLast = now;
+              _cLastPos = e.localPosition;
+              _cPtr = e.pointer;
               _cPick = pointFor(e.localPosition - const Offset(_cPad, _cPad));
               _cGrab = sz * (1 - ys[_cPick]) - (e.localPosition.dy - _cPad);
               _begin();
             },
             onPointerMove: (e) {
-              if (_cPick < 0) return;
+              if (e.pointer != _cPtr || _cPick < 0) return;
               _set('curve$_cPick', (1 - (e.localPosition.dy - _cPad + _cGrab) / sz).clamp(0.0, 1.0));
             },
-            onPointerUp: (_) {
+            onPointerUp: (e) {
+              if (e.pointer != _cPtr) return;
+              _cPtr = -1;
               if (_cPick < 0) return;
               _cPick = -1;
               _end();
             },
-            onPointerCancel: (_) {
+            onPointerCancel: (e) {
+              if (e.pointer != _cPtr) return;
+              _cPtr = -1;
               if (_cPick < 0) return;
               _cPick = -1;
               _end();

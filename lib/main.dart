@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -53,6 +54,37 @@ class LuminaApp extends StatelessWidget {
 }
 
 final Map<String, ui.Image> _thumbs = {};
+final Map<String, int> _thumbUse = {};
+int _thumbBusy = 0;
+final List<Completer<void>> _thumbWait = [];
+
+Future<void> _thumbAcquire() async {
+  if (_thumbBusy < 2) {
+    _thumbBusy++;
+    return;
+  }
+  final c = Completer<void>();
+  _thumbWait.add(c);
+  await c.future;
+}
+
+void _thumbRelease() {
+  if (_thumbWait.isNotEmpty) {
+    _thumbWait.removeAt(0).complete();
+  } else {
+    _thumbBusy--;
+  }
+}
+
+void _thumbEvict() {
+  if (_thumbs.length <= 90) return;
+  for (final k in _thumbs.keys.toList()) {
+    if (_thumbs.length <= 60) break;
+    if ((_thumbUse[k] ?? 0) > 0) continue;
+    final im = _thumbs.remove(k);
+    if (im != null) Future.delayed(const Duration(seconds: 2), im.dispose);
+  }
+}
 
 /// Thumbnail with the edit applied (look, crop and rotation), so edited photos show as edited.
 class Thumb extends StatefulWidget {
@@ -82,46 +114,84 @@ class _ThumbState extends State<Thumb> {
     if (_k != _key) _go();
   }
 
+  @override
+  void dispose() {
+    _unuse();
+    super.dispose();
+  }
+
+  void _unuse() {
+    final k = _key;
+    if (k != null && im != null) {
+      final n = (_thumbUse[k] ?? 1) - 1;
+      if (n <= 0) {
+        _thumbUse.remove(k);
+      } else {
+        _thumbUse[k] = n;
+      }
+    }
+  }
+
+  void _use(String k, ui.Image image) {
+    _unuse();
+    _key = k;
+    im = image;
+    _thumbUse[k] = (_thumbUse[k] ?? 0) + 1;
+  }
+
   Future<void> _go() async {
     final key = _k;
-    _key = key;
     final c = _thumbs[key];
     if (c != null) {
-      im = c;
+      _use(key, c);
       failed = false;
+      if (mounted && c != im) setState(() {});
       return;
     }
+    _unuse();
+    _key = key;
+    im = null;
+    await _thumbAcquire();
+    ui.Image? result;
     try {
-      final it = widget.item;
-      final bytes = it.isAsset ? await loadAssetBytes(it.path) : await File(it.path).readAsBytes();
-      final base = await decodeBytes(bytes, maxEdge: widget.edge);
-      ui.Image result = base;
-      if (!it.edit.isEmpty) {
-        final lit = await renderEdit(base, it.edit);
-        final g = Geo.of(it.edit);
-        if (g.identity) {
-          result = lit;
-        } else {
-          final o = g.outSize(lit.width.toDouble(), lit.height.toDouble());
-          final rec = ui.PictureRecorder();
-          paintGeo(ui.Canvas(rec), lit, g, o);
-          final pic = rec.endRecording();
-          result = await pic.toImage(o.width.round(), o.height.round());
-          pic.dispose();
-          lit.dispose();
+      if (!mounted || _key != key) return;
+      final cached = _thumbs[key];
+      if (cached != null) {
+        result = cached;
+      } else {
+        final it = widget.item;
+        final bytes = it.isAsset ? await loadAssetBytes(it.path) : await File(it.path).readAsBytes();
+        final base = await decodeBytes(bytes, maxEdge: widget.edge);
+        result = base;
+        if (!it.edit.isEmpty) {
+          final lit = await renderEdit(base, it.edit);
+          final g = Geo.of(it.edit);
+          if (g.identity) {
+            result = lit;
+          } else {
+            final o = g.outSize(lit.width.toDouble(), lit.height.toDouble());
+            final rec = ui.PictureRecorder();
+            paintGeo(ui.Canvas(rec), lit, g, o);
+            final pic = rec.endRecording();
+            result = await pic.toImage(o.width.round(), o.height.round());
+            pic.dispose();
+            lit.dispose();
+          }
+          base.dispose();
         }
-        if (!identical(result, base)) base.dispose();
+        _thumbs[key] = result;
+        _thumbEvict();
       }
-      if (_thumbs.length > 120) _thumbs.clear();
-      _thumbs[key] = result;
       if (mounted && _key == key) {
         setState(() {
-          im = result;
+          _use(key, result!);
           failed = false;
         });
       }
     } catch (_) {
       if (mounted && _key == key) setState(() => failed = true);
+    } finally {
+      _thumbRelease();
     }
   }
 
@@ -151,6 +221,13 @@ class _HomeShellState extends State<HomeShell> {
   void initState() {
     super.initState();
     if (!kIsWeb) {
+      getTemporaryDirectory().then((d) async {
+        try {
+          await for (final e in d.list()) {
+            if (e is File && e.path.endsWith('.lumina')) await e.delete();
+          }
+        } catch (_) {}
+      });
       quietCheck().then((v) {
         if (v != null) {
           store.updateAvailable = v;
@@ -328,7 +405,9 @@ class _HomeShellState extends State<HomeShell> {
     }
     final it = await pickItem();
     if (it == null || !mounted) return;
-    it.edit = Edit(Map.of(p.v));
+    const geo = ['rot', 'flipH', 'aspect', 'straighten', 'zoom', 'distort', 'lensVig', 'cropL', 'cropT', 'cropR', 'cropB'];
+    final keep = {for (final k in geo) if (it.edit.v.containsKey(k)) k: it.edit.v[k]!};
+    it.edit = Edit({...p.v, ...keep}, List.of(it.edit.spots));
     await store.save();
     if (!mounted) return;
     Navigator.push(context, MaterialPageRoute(builder: (_) => EditorPage(item: it)));
@@ -352,6 +431,11 @@ class _HomeShellState extends State<HomeShell> {
       final f = File('${dir.path}/${safe.isEmpty ? 'preset' : safe}.lumina');
       await f.writeAsString(jsonEncode(p.toJson()));
       await SharePlus.instance.share(ShareParams(files: [XFile(f.path, mimeType: 'application/octet-stream')], text: 'Lumina preset: ${p.name}'));
+      Future.delayed(const Duration(minutes: 2), () {
+        try {
+          f.deleteSync();
+        } catch (_) {}
+      });
     } catch (e) {
       _snack('Could not share this preset');
     }
@@ -361,27 +445,37 @@ class _HomeShellState extends State<HomeShell> {
     try {
       final files = await FilePicker.pickFiles();
       if (files.isEmpty) return;
-      var ok = 0, bad = 0;
+      var ok = 0, bad = 0, full = false;
       for (final f in files) {
-        final path = f.path;
-        if (path == null) {
+        try {
+          final path = f.path;
+          final name = (f.name).toLowerCase();
+          if (path == null || !(name.endsWith('.lumina') || name.endsWith('.json'))) {
+            bad++;
+            continue;
+          }
+          if (await File(path).length() > 100000) {
+            bad++;
+            continue;
+          }
+          final p = Preset.parseShared(await File(path).readAsString(), '${DateTime.now().microsecondsSinceEpoch}$ok');
+          if (p == null) {
+            bad++;
+          } else if (await store.addImported(p)) {
+            ok++;
+          } else {
+            full = true;
+            break;
+          }
+        } catch (_) {
           bad++;
-          continue;
-        }
-        final len = await File(path).length();
-        if (len > 100000) {
-          bad++;
-          continue;
-        }
-        final p = Preset.parseShared(await File(path).readAsString(), '${DateTime.now().microsecondsSinceEpoch}$ok');
-        if (p == null) {
-          bad++;
-        } else {
-          await store.addImported(p);
-          ok++;
         }
       }
-      _snack(ok > 0 ? 'Imported $ok preset${ok == 1 ? '' : 's'}${bad > 0 ? ', $bad not valid' : ''}' : 'That is not a Lumina preset file');
+      _snack(full
+          ? 'Preset limit reached (${Store.maxUserPresets}). Delete some first.'
+          : ok > 0
+              ? 'Imported $ok preset${ok == 1 ? '' : 's'}${bad > 0 ? ', $bad not valid' : ''}'
+              : 'That is not a Lumina preset file');
     } catch (e) {
       _snack('Could not import that file');
     }
