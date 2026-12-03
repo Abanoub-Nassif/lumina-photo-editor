@@ -44,6 +44,7 @@ class _EditorPageState extends State<EditorPage> {
   int toolIdx = 2;
   int band = 0, hslMode = 1;
   List<ui.Image?> presetThumbs = [];
+  List<List<int>>? hist; // r,g,b,lum bins
 
   Tool get tool => tools[toolIdx];
 
@@ -98,8 +99,26 @@ class _EditorPageState extends State<EditorPage> {
       final old = processed;
       setState(() => processed = out);
       if (old != null) WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+      if (panelOpen && (tool.id == 'light' || tool.id == 'color')) await _updateHist();
     } while (dirty);
     busy = false;
+  }
+
+  Future<void> _updateHist() async {
+    if (small == null) return;
+    final t = await renderEdit(small!, edit);
+    final bd = await t.toByteData(format: ui.ImageByteFormat.rawRgba);
+    t.dispose();
+    if (bd == null || !mounted) return;
+    final b = bd.buffer.asUint8List();
+    final h = List.generate(4, (_) => List.filled(64, 0));
+    for (var i = 0; i < b.length; i += 4) {
+      h[0][b[i] >> 2]++;
+      h[1][b[i + 1] >> 2]++;
+      h[2][b[i + 2] >> 2]++;
+      h[3][((b[i] * 54 + b[i + 1] * 183 + b[i + 2] * 19) >> 8) >> 2]++;
+    }
+    setState(() => hist = h);
   }
 
   void _persist() {
@@ -391,6 +410,18 @@ class _EditorPageState extends State<EditorPage> {
     _render();
   }
 
+  Widget histogram() {
+    if (hist == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _updateHist());
+      return const SizedBox(height: 64);
+    }
+    return Container(
+      height: 64, margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      decoration: BoxDecoration(color: C.surface, borderRadius: BorderRadius.circular(6)),
+      child: CustomPaint(painter: HistPainter(hist!), size: Size.infinite),
+    );
+  }
+
   Widget sliderFor(Param p) => SliderRow(
         param: p,
         value: edit.get(p.key),
@@ -408,7 +439,10 @@ class _EditorPageState extends State<EditorPage> {
       case 'masking': return maskPanel();
     }
     final ps = panelParams();
-    return ListView(padding: EdgeInsets.zero, children: [for (final p in ps) sliderFor(p)]);
+    return ListView(padding: EdgeInsets.zero, children: [
+      if (tool.id == 'light') histogram(),
+      for (final p in ps) sliderFor(p),
+    ]);
   }
 
   // presets
@@ -515,6 +549,7 @@ class _EditorPageState extends State<EditorPage> {
     final modeNames = ['Hue', 'Saturation', 'Luminance'];
     final key = '$h${modeKeys[hslMode]}';
     return ListView(padding: EdgeInsets.zero, children: [
+      histogram(),
       for (final p in colorParams) sliderFor(p),
       SwitchListTile(
         dense: true, title: const Text('Black & White', style: TextStyle(fontSize: 13)),
@@ -782,4 +817,32 @@ class CenteredTrack extends SliderTrackShape with BaseSliderTrackShape {
       canvas.drawRect(Rect.fromCenter(center: Offset(defX, rect.center.dy), width: 1, height: 8), Paint()..color = C.text2);
     }
   }
+}
+
+class HistPainter extends CustomPainter {
+  final List<List<int>> h;
+  HistPainter(this.h);
+  @override
+  void paint(Canvas canvas, Size size) {
+    var mx = 1;
+    for (final ch in h) {
+      for (var i = 1; i < 63; i++) {
+        mx = math.max(mx, ch[i]);
+      }
+    }
+    final cols = [const Color(0x99FF5C5C), const Color(0x9946B450), const Color(0x993D8BFF), const Color(0x55FFFFFF)];
+    for (var c = 0; c < 4; c++) {
+      final path = Path()..moveTo(0, size.height);
+      for (var i = 0; i < 64; i++) {
+        final v = math.min(1.0, h[c][i] / mx);
+        path.lineTo(size.width * i / 63, size.height - v * (size.height - 4));
+      }
+      path.lineTo(size.width, size.height);
+      path.close();
+      canvas.drawPath(path, Paint()..color = cols[c]..blendMode = c == 3 ? BlendMode.srcOver : BlendMode.plus);
+    }
+  }
+
+  @override
+  bool shouldRepaint(HistPainter o) => true;
 }
