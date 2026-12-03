@@ -35,7 +35,7 @@ class Store extends ChangeNotifier {
     if (!kIsWeb) {
       final dir = await getApplicationDocumentsDirectory();
       final id = DateTime.now().microsecondsSinceEpoch.toString();
-      final ext = srcPath.contains('.') ? srcPath.split('.').last : 'jpg';
+      final ext = safeExt(srcPath);
       dest = '${dir.path}/$id.$ext';
       await File(srcPath).copy(dest);
       items.insert(0, LibItem(id, 'file:$dest', Edit()));
@@ -52,4 +52,11 @@ class Store extends ChangeNotifier {
     }
     await save();
   }
+}
+
+String safeExt(String path) {
+  const ok = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'};
+  final dot = path.lastIndexOf('.');
+  final e = dot >= 0 ? path.substring(dot + 1).toLowerCase() : '';
+  return ok.contains(e) ? e : 'jpg';
 }

@@ -4,3 +4,7 @@ build/
 *.iml
 android/.gradle/
 android/local.properties
+.flutter-plugins-dependencies
+key.properties
+*.jks
+*.keystore

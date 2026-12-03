@@ -30,5 +30,6 @@ flutter:
     - assets/s4.jpg
     - assets/s5.jpg
     - assets/s6.jpg
+    - assets/exif6.jpg
   shaders:
     - shaders/edit.frag

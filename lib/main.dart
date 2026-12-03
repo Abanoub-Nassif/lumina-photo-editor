@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -44,9 +45,54 @@ class LuminaApp extends StatelessWidget {
   }
 }
 
-ImageProvider thumbProvider(LibItem it, {int w = 360}) {
-  if (it.isAsset) return ResizeImage(AssetImage(it.path), width: w);
-  return ResizeImage(FileImage(File(it.path)), width: w);
+final Map<String, ui.Image> _thumbs = {};
+
+class Thumb extends StatefulWidget {
+  final LibItem item;
+  final int edge;
+  const Thumb(this.item, {super.key, this.edge = 300});
+  @override
+  State<Thumb> createState() => _ThumbState();
+}
+
+class _ThumbState extends State<Thumb> {
+  ui.Image? im;
+  bool failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _go();
+  }
+
+  Future<void> _go() async {
+    final key = '${widget.item.id}@${widget.edge}';
+    final c = _thumbs[key];
+    if (c != null) {
+      im = c;
+      return;
+    }
+    try {
+      final it = widget.item;
+      final bytes = it.isAsset ? await loadAssetBytes(it.path) : await File(it.path).readAsBytes();
+      final t = await decodeBytes(bytes, maxEdge: widget.edge);
+      if (_thumbs.length > 80) _thumbs.clear();
+      _thumbs[key] = t;
+      if (mounted) setState(() => im = t);
+    } catch (_) {
+      if (mounted) setState(() => failed = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (failed) return const ColoredBox(color: C.panel, child: Center(child: Icon(Icons.broken_image_outlined, color: C.dis)));
+    if (im == null) return const ColoredBox(color: C.panel);
+    return FittedBox(
+      fit: BoxFit.cover, clipBehavior: Clip.hardEdge,
+      child: SizedBox(width: im!.width.toDouble(), height: im!.height.toDouble(), child: RawImage(image: im)),
+    );
+  }
 }
 
 class HomeShell extends StatefulWidget {
@@ -157,7 +203,7 @@ class _HomeShellState extends State<HomeShell> {
                     onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => EditorPage(item: it))),
                     onLongPress: () => confirmDelete(it),
                     child: Stack(fit: StackFit.expand, children: [
-                      Image(image: thumbProvider(it), fit: BoxFit.cover, gaplessPlayback: true),
+                      Thumb(it),
                       if (!it.edit.isEmpty)
                         const Positioned(
                           right: 6, bottom: 6,
@@ -205,7 +251,7 @@ class _HomeShellState extends State<HomeShell> {
                 borderRadius: BorderRadius.circular(8),
                 child: a.$2.isEmpty
                     ? Container(color: C.panel, child: const Center(child: Icon(Icons.image_outlined, color: C.dis)))
-                    : SizedBox.expand(child: Image(image: thumbProvider(a.$2.first), fit: BoxFit.cover)),
+                    : SizedBox.expand(child: Thumb(a.$2.first)),
               ),
             ),
             const SizedBox(height: 6),
@@ -253,7 +299,7 @@ class _HomeShellState extends State<HomeShell> {
           itemCount: store.items.length,
           itemBuilder: (c, i) => GestureDetector(
             onTap: () => Navigator.pop(c, store.items[i]),
-            child: Image(image: thumbProvider(store.items[i], w: 200), fit: BoxFit.cover),
+            child: Thumb(store.items[i], edge: 200),
           ),
         ),
       ),

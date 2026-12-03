@@ -1,7 +1,9 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 import 'models.dart';
@@ -11,15 +13,108 @@ ui.FragmentProgram? _program;
 Future<ui.FragmentProgram> loadProgram() async =>
     _program ??= await ui.FragmentProgram.fromAsset('shaders/edit.frag');
 
+/// Reads the EXIF orientation (1..8) from JPEG bytes; 1 when absent.
+int exifOrientation(Uint8List b) {
+  try {
+    if (b.length < 4 || b[0] != 0xFF || b[1] != 0xD8) return 1;
+    var i = 2;
+    while (i + 4 < b.length) {
+      if (b[i] != 0xFF) return 1;
+      final m = b[i + 1];
+      if (m == 0xD9 || m == 0xDA) return 1;
+      final len = (b[i + 2] << 8) | b[i + 3];
+      if (m == 0xE1 && i + 10 < b.length &&
+          b[i + 4] == 0x45 && b[i + 5] == 0x78 && b[i + 6] == 0x69 && b[i + 7] == 0x66) {
+        final t = i + 10; // TIFF header
+        final le = b[t] == 0x49;
+        int u16(int o) => le ? (b[o] | (b[o + 1] << 8)) : ((b[o] << 8) | b[o + 1]);
+        int u32(int o) => le
+            ? (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24))
+            : ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]);
+        final ifd = t + u32(t + 4);
+        final n = u16(ifd);
+        for (var k = 0; k < n; k++) {
+          final e = ifd + 2 + k * 12;
+          if (e + 12 > b.length) return 1;
+          if (u16(e) == 0x0112) {
+            final v = u16(e + 8);
+            return (v >= 1 && v <= 8) ? v : 1;
+          }
+        }
+        return 1;
+      }
+      i += 2 + len;
+    }
+  } catch (_) {}
+  return 1;
+}
+
+bool? _flutterExif;
+
+/// Does this Flutter engine already apply EXIF orientation when decoding?
+/// Checked once with a tiny bundled JPEG (stored 40x20, orientation 6).
+Future<bool> flutterAppliesExif() async {
+  if (_flutterExif != null) return _flutterExif!;
+  try {
+    final bytes = await loadAssetBytes('assets/exif6.jpg');
+    final codec = await ui.instantiateImageCodec(bytes);
+    final f = await codec.getNextFrame();
+    _flutterExif = f.image.width < f.image.height;
+    f.image.dispose();
+    codec.dispose();
+  } catch (_) {
+    _flutterExif = true;
+  }
+  return _flutterExif!;
+}
+
+Future<ui.Image> applyOrientation(ui.Image im, int o) async {
+  if (o <= 1 || o > 8) return im;
+  final w = im.width.toDouble(), h = im.height.toDouble();
+  final swap = o >= 5;
+  List<double> m;
+  switch (o) {
+    case 2: m = [-1, 0, 1, 0, w, 0]; break;
+    case 3: m = [-1, 0, 0, -1, w, h]; break;
+    case 4: m = [1, 0, 0, -1, 0, h]; break;
+    case 5: m = [0, 1, 1, 0, 0, 0]; break;
+    case 6: m = [0, 1, -1, 0, h, 0]; break;
+    case 7: m = [0, -1, -1, 0, h, w]; break;
+    default: m = [0, -1, 1, 0, 0, w]; break;
+  }
+  final rec = ui.PictureRecorder();
+  final c = ui.Canvas(rec);
+  c.transform(Float64List.fromList([m[0], m[1], 0, 0, m[2], m[3], 0, 0, 0, 0, 1, 0, m[4], m[5], 0, 1]));
+  c.drawImage(im, ui.Offset.zero, ui.Paint()..filterQuality = ui.FilterQuality.high);
+  final pic = rec.endRecording();
+  final out = await pic.toImage((swap ? h : w).round(), (swap ? w : h).round());
+  pic.dispose();
+  im.dispose();
+  return out;
+}
+
+/// Decodes once at a reduced size (never at full resolution) and fixes EXIF rotation.
 Future<ui.Image> decodeBytes(Uint8List bytes, {int maxEdge = 1600}) async {
-  final codec0 = await ui.instantiateImageCodec(bytes);
-  final f0 = await codec0.getNextFrame();
-  final w = f0.image.width, h = f0.image.height;
-  if (math.max(w, h) <= maxEdge) return f0.image;
-  f0.image.dispose();
-  final codec = await ui.instantiateImageCodec(bytes,
-      targetWidth: w >= h ? maxEdge : null, targetHeight: h > w ? maxEdge : null);
-  return (await codec.getNextFrame()).image;
+  if (kIsWeb) {
+    final c = await ui.instantiateImageCodec(bytes);
+    final f = await c.getNextFrame();
+    c.dispose();
+    return f.image;
+  }
+  final buf = await ui.ImmutableBuffer.fromUint8List(bytes);
+  final desc = await ui.ImageDescriptor.encoded(buf);
+  final w = desc.width, h = desc.height;
+  final big = math.max(w, h) > maxEdge;
+  final codec = await desc.instantiateCodec(
+      targetWidth: big && w >= h ? maxEdge : null, targetHeight: big && h > w ? maxEdge : null);
+  final frame = await codec.getNextFrame();
+  codec.dispose();
+  desc.dispose();
+  buf.dispose();
+  var im = frame.image;
+  final o = exifOrientation(bytes);
+  if (o > 1 && !await flutterAppliesExif()) im = await applyOrientation(im, o);
+  return im;
 }
 
 Future<Uint8List> loadAssetBytes(String path) async =>
@@ -133,7 +228,12 @@ Future<ui.Image> lutImage(Edit e) async {
   final done = Completer<ui.Image>();
   ui.decodeImageFromPixels(b, 256, 1, ui.PixelFormat.rgba8888, done.complete);
   final im = await done.future;
-  if (_lutCache.length > 24) _lutCache.clear();
+  if (_lutCache.length > 24) {
+    for (final v in _lutCache.values) {
+      v.dispose();
+    }
+    _lutCache.clear();
+  }
   _lutCache[key] = im;
   return im;
 }
@@ -185,7 +285,7 @@ class Geo {
       e.get('zoom') / 100, e.get('cropL'), e.get('cropT'), e.get('cropR'), e.get('cropB'));
 
   /// Same rotation and straighten but the whole frame (used while cropping).
-  Geo uncropped() => Geo(rot, flip, straighten, 1);
+  Geo uncropped() => Geo(rot, flip, 0, 1);
 
   bool get identity => rot == 0 && !flip && straighten == 0 && zoom == 1 && cl == 0 && ct == 0 && cr == 1 && cb == 1;
 
@@ -226,6 +326,17 @@ void paintGeo(ui.Canvas canvas, ui.Image im, Geo g, ui.Size out) {
   canvas.restore();
 }
 
+class _EncodeJob {
+  final Uint8List rgba;
+  final int w, h, quality;
+  _EncodeJob(this.rgba, this.w, this.h, this.quality);
+}
+
+Uint8List _encodeJob(_EncodeJob j) {
+  final im = img.Image.fromBytes(width: j.w, height: j.h, bytes: j.rgba.buffer, numChannels: 4);
+  return Uint8List.fromList(img.encodeJpg(im, quality: j.quality));
+}
+
 Future<Uint8List> exportJpeg(ui.Image processed, Edit e, {int quality = 92}) async {
   final g = Geo.of(e);
   final o = g.outSize(processed.width.toDouble(), processed.height.toDouble());
@@ -234,9 +345,10 @@ Future<Uint8List> exportJpeg(ui.Image processed, Edit e, {int quality = 92}) asy
   paintGeo(canvas, processed, g, o);
   final pic = rec.endRecording();
   final fin = await pic.toImage(o.width.round(), o.height.round());
+  pic.dispose();
   final bd = await fin.toByteData(format: ui.ImageByteFormat.rawRgba);
   final w = fin.width, h = fin.height;
-  final bytes = bd!.buffer.asUint8List();
-  final im = img.Image.fromBytes(width: w, height: h, bytes: bytes.buffer, numChannels: 4);
-  return Uint8List.fromList(img.encodeJpg(im, quality: quality));
+  fin.dispose();
+  final bytes = Uint8List.fromList(bd!.buffer.asUint8List());
+  return compute(_encodeJob, _EncodeJob(bytes, w, h, quality));
 }

@@ -40,7 +40,9 @@ class EditorPage extends StatefulWidget {
 class _EditorPageState extends State<EditorPage> {
   late Edit edit = widget.item.edit.copy();
   final List<Edit> undo = [], redo = [];
-  ui.Image? src, processed, small;
+  ui.Image? src, srcLow, processed, small;
+  bool interactive = false, failed = false;
+  String errMsg = '';
   bool busy = false, dirty = false, compare = false, panelOpen = true, exporting = false;
   int toolIdx = 2;
   int band = 0, hslMode = 1;
@@ -71,20 +73,33 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   Future<void> _load() async {
-    final it = widget.item;
-    final bytes = it.isAsset ? await loadAssetBytes(it.path) : await File(it.path).readAsBytes();
-    final im = await decodeBytes(bytes, maxEdge: 1400);
-    final rec = ui.PictureRecorder();
-    final c = ui.Canvas(rec);
-    final k = 160 / math.max(im.width, im.height);
-    final sw = (im.width * k).round(), sh = (im.height * k).round();
-    c.drawImageRect(im, ui.Rect.fromLTWH(0, 0, im.width.toDouble(), im.height.toDouble()),
-        ui.Rect.fromLTWH(0, 0, sw.toDouble(), sh.toDouble()), ui.Paint()..filterQuality = ui.FilterQuality.medium);
-    small = await rec.endRecording().toImage(sw, sh);
-    if (!mounted) return;
-    src = im;
-    setState(() {});
-    _render();
+    try {
+      final it = widget.item;
+      final bytes = it.isAsset ? await loadAssetBytes(it.path) : await File(it.path).readAsBytes();
+      final im = await decodeBytes(bytes, maxEdge: 1400);
+      if (im.width < 1 || im.height < 1) throw Exception('empty image');
+      Future<ui.Image> scaled(int edge) async {
+        final rec = ui.PictureRecorder();
+        final c = ui.Canvas(rec);
+        final k = edge / math.max(im.width, im.height);
+        final sw = math.max(1, (im.width * k).round()), sh = math.max(1, (im.height * k).round());
+        c.drawImageRect(im, ui.Rect.fromLTWH(0, 0, im.width.toDouble(), im.height.toDouble()),
+            ui.Rect.fromLTWH(0, 0, sw.toDouble(), sh.toDouble()), ui.Paint()..filterQuality = ui.FilterQuality.medium);
+        final pic = rec.endRecording();
+        final out = await pic.toImage(sw, sh);
+        pic.dispose();
+        return out;
+      }
+
+      small = await scaled(160);
+      srcLow = math.max(im.width, im.height) > 1000 ? await scaled(1000) : null;
+      if (!mounted) return;
+      src = im;
+      setState(() {});
+      _render();
+    } catch (e) {
+      if (mounted) setState(() { failed = true; errMsg = e.toString(); });
+    }
   }
 
   Future<void> _render() async {
@@ -94,16 +109,25 @@ class _EditorPageState extends State<EditorPage> {
       return;
     }
     busy = true;
-    do {
-      dirty = false;
-      final out = await renderEdit(src!, edit);
-      if (!mounted) return;
-      final old = processed;
-      setState(() => processed = out);
-      if (old != null) WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
-      if (panelOpen && (tool.id == 'light' || tool.id == 'color')) await _updateHist();
-    } while (dirty);
-    busy = false;
+    try {
+      do {
+        dirty = false;
+        final input = (interactive && srcLow != null) ? srcLow! : src!;
+        final out = await renderEdit(input, edit);
+        if (!mounted) {
+          out.dispose();
+          return;
+        }
+        final old = processed;
+        setState(() => processed = out);
+        if (old != null) WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+        if (panelOpen && (tool.id == 'light' || tool.id == 'color')) await _updateHist();
+      } while (dirty);
+    } catch (e) {
+      _snack('Preview error: ${e.toString().split('\n').first}');
+    } finally {
+      busy = false;
+    }
   }
 
   Future<void> _updateHist() async {
@@ -129,12 +153,16 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   void _begin() {
+    interactive = true;
     undo.add(edit.copy());
     redo.clear();
     if (undo.length > 60) undo.removeAt(0);
   }
 
   void _end() {
+    final wasInteractive = interactive;
+    interactive = false;
+    if (wasInteractive) _render();
     if (undo.isNotEmpty && undo.last.encode() == edit.encode()) undo.removeLast();
     setState(() {});
     _persist();
@@ -167,17 +195,28 @@ class _EditorPageState extends State<EditorPage> {
   Future<void> _export() async {
     if (exporting) return;
     setState(() => exporting = true);
+    ui.Image? full, out;
     try {
+      try {
+        if (!await Gal.hasAccess()) {
+          if (!await Gal.requestAccess()) {
+            _snack('Allow photo access in Settings to save edited photos');
+            return;
+          }
+        }
+      } catch (_) {}
       final it = widget.item;
       final bytes = it.isAsset ? await loadAssetBytes(it.path) : await File(it.path).readAsBytes();
-      final full = await decodeBytes(bytes, maxEdge: 3000);
-      final out = await renderEdit(full, edit);
+      full = await decodeBytes(bytes, maxEdge: 2560);
+      out = await renderEdit(full, edit);
       final jpg = await exportJpeg(out, edit);
       await Gal.putImageBytes(jpg, name: 'Lumina_${DateTime.now().millisecondsSinceEpoch}', album: 'Lumina');
       _snack('Saved to Pictures/Lumina');
     } catch (e) {
       _snack('Export failed: ${e.toString().split('\n').first}');
     } finally {
+      full?.dispose();
+      out?.dispose();
       if (mounted) setState(() => exporting = false);
     }
   }
@@ -190,6 +229,13 @@ class _EditorPageState extends State<EditorPage> {
   @override
   void dispose() {
     _persist();
+    src?.dispose();
+    srcLow?.dispose();
+    small?.dispose();
+    processed?.dispose();
+    for (final t in presetThumbs) {
+      t?.dispose();
+    }
     super.dispose();
   }
 
@@ -395,6 +441,9 @@ class _EditorPageState extends State<EditorPage> {
   bool get ignoreGeo => tool.id == 'healing' || tool.id == 'masking';
 
   Widget photoArea() {
+    if (failed) {
+      return ColoredBox(color: C.canvas, child: Center(child: Text('Could not open this photo \n$errMsg', style: TextStyle(color: C.text2))));
+    }
     if (processed == null || src == null) {
       return const ColoredBox(color: C.canvas, child: Center(child: CircularProgressIndicator(strokeWidth: 2)));
     }
@@ -610,7 +659,7 @@ class _EditorPageState extends State<EditorPage> {
         return GestureDetector(
           onTap: () {
             _begin();
-            final keep = {for (final k in [...geoKeys, 'maskType', 'maskX', 'maskY']) if (edit.v.containsKey(k)) k: edit.v[k]!};
+            final keep = {for (final k in geoKeys) if (edit.v.containsKey(k)) k: edit.v[k]!};
             edit = Edit({...p.v, ...keep}, edit.spots);
             _end();
             _render();
@@ -714,8 +763,8 @@ class _EditorPageState extends State<EditorPage> {
     ]);
   }
 
-  Widget _iconBtn(IconData i, String l, VoidCallback f) => TextButton.icon(
-        onPressed: f, icon: Icon(i, color: C.text), label: Text(l, style: const TextStyle(color: C.text, fontSize: 13)),
+  Widget _iconBtn(IconData i, String l, VoidCallback? f) => TextButton.icon(
+        onPressed: f, icon: Icon(i, color: f == null ? C.dis : C.text), label: Text(l, style: TextStyle(color: f == null ? C.dis : C.text, fontSize: 13)),
       );
 
   // color
@@ -780,13 +829,13 @@ class _EditorPageState extends State<EditorPage> {
       ),
       sliderFor(healParams[0]),
       Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-        _iconBtn(Icons.undo, 'Remove last', edit.spots.isEmpty ? () {} : () {
+        _iconBtn(Icons.undo, 'Remove last', edit.spots.isEmpty ? null : () {
           _begin();
           edit.spots.removeLast();
           _end();
           _render();
         }),
-        _iconBtn(Icons.delete_outline, 'Clear all', edit.spots.isEmpty ? () {} : () {
+        _iconBtn(Icons.delete_outline, 'Clear all', edit.spots.isEmpty ? null : () {
           _begin();
           edit.spots.clear();
           _end();

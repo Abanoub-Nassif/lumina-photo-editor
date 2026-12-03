@@ -34,11 +34,22 @@ android {
         versionName = flutter.versionName
     }
 
+    val ksPath: String? = System.getenv("KS_PATH")
+    signingConfigs {
+        if (ksPath != null) {
+            create("lumina") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("KS_PASS")
+                keyAlias = "lumina"
+                keyPassword = System.getenv("KS_PASS")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // Tag builds sign with the fixed Lumina key from repo secrets; other builds use the debug key.
+            signingConfig = if (ksPath != null) signingConfigs.getByName("lumina") else signingConfigs.getByName("debug")
         }
     }
 }
