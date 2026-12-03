@@ -132,6 +132,20 @@ class Edit {
 
   bool get isEmpty => v.isEmpty && spots.isEmpty;
 
+  static bool isPresetKey(String k) {
+    if (geoPresetKeys.contains(k)) return false;
+    if (_defs.containsKey(k)) return true;
+    if (k == 'bw' || k == 'maskType' || k == 'maskInvert') return true;
+    return RegExp(r'^hsl[0-7][hsl]$').hasMatch(k);
+  }
+
+  static double clampKey(String k, double x) {
+    final d = _defs[k];
+    if (d != null) return x.clamp(d.min, d.max).toDouble();
+    if (k.startsWith('hsl')) return x.clamp(-100, 100).toDouble();
+    return x.clamp(0, 1).toDouble();
+  }
+
   Edit copy() => Edit(Map.of(v), List.of(spots));
 
   Map<String, dynamic> toJson() => {
@@ -150,8 +164,44 @@ class Edit {
 class Preset {
   final String name;
   final Map<String, double> v;
-  const Preset(this.name, this.v);
+  final String? id; // non-null for presets the user made or imported
+  const Preset(this.name, this.v, {this.id});
+  bool get isUser => id != null;
+
+  Map<String, dynamic> toJson() => {'lumina_preset': 1, 'name': name, 'v': v};
+  Map<String, dynamic> toStore() => {'id': id, 'name': name, 'v': v};
+
+  static Preset fromStore(Map<String, dynamic> j) =>
+      Preset(j['name'] as String, {for (final e in (j['v'] as Map).entries) e.key as String: (e.value as num).toDouble()}, id: j['id'] as String);
+
+  /// Parse a shared preset file. Untrusted input: only known keys, numbers clamped to their range,
+  /// geometry (crop/rotate) never comes from a preset. Returns null if it is not a Lumina preset.
+  static Preset? parseShared(String text, String id) {
+    try {
+      if (text.length > 100000) return null;
+      final j = jsonDecode(text);
+      if (j is! Map || j['lumina_preset'] != 1 || j['v'] is! Map) return null;
+      var name = (j['name'] is String ? j['name'] as String : 'Imported').trim();
+      if (name.isEmpty) name = 'Imported';
+      if (name.length > 40) name = name.substring(0, 40);
+      final out = <String, double>{};
+      for (final e in (j['v'] as Map).entries) {
+        final k = e.key;
+        final val = e.value;
+        if (k is! String || val is! num || !val.isFinite) continue;
+        if (!Edit.isPresetKey(k)) continue;
+        out[k] = Edit.clampKey(k, val.toDouble());
+        if (out.length >= 120) break;
+      }
+      if (out.isEmpty) return null;
+      return Preset(name, out, id: id);
+    } catch (_) {
+      return null;
+    }
+  }
 }
+
+const geoPresetKeys = {'rot', 'flipH', 'aspect', 'straighten', 'zoom', 'distort', 'lensVig', 'cropL', 'cropT', 'cropR', 'cropB'};
 
 const presets = <Preset>[
   Preset('Original', {}),

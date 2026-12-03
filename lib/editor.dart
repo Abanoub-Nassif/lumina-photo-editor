@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
 import 'main.dart' show store;
@@ -32,7 +33,8 @@ const tools = [
 class EditorPage extends StatefulWidget {
   final LibItem item;
   final String? demoTool, demoPreset;
-  const EditorPage({super.key, required this.item, this.demoTool, this.demoPreset});
+  final bool scratch; // used to build a new preset: nothing is saved to the photo
+  const EditorPage({super.key, required this.item, this.demoTool, this.demoPreset, this.scratch = false});
   @override
   State<EditorPage> createState() => _EditorPageState();
 }
@@ -148,6 +150,7 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   void _persist() {
+    if (widget.scratch) return;
     widget.item.edit = edit.copy();
     store.save();
   }
@@ -209,7 +212,7 @@ class _EditorPageState extends State<EditorPage> {
       final bytes = it.isAsset ? await loadAssetBytes(it.path) : await File(it.path).readAsBytes();
       full = await decodeBytes(bytes, maxEdge: 2560);
       out = await renderEdit(full, edit);
-      final jpg = await exportJpeg(out, edit);
+      final jpg = await exportJpeg(out, edit, quality: store.quality);
       await Gal.putImageBytes(jpg, name: 'Lumina_${DateTime.now().millisecondsSinceEpoch}', album: 'Lumina');
       _snack('Saved to Pictures/Lumina');
     } catch (e) {
@@ -287,6 +290,8 @@ class _EditorPageState extends State<EditorPage> {
               edit = Edit();
               _end();
               _render();
+            } else if (v == 'preset') {
+              _saveAsPreset();
             } else if (v == 'copy') {
               _snack('Settings copied');
               clipboard = edit.copy();
@@ -300,6 +305,7 @@ class _EditorPageState extends State<EditorPage> {
           itemBuilder: (c) => const [
             PopupMenuItem(value: 'copy', child: Text('Copy edit settings')),
             PopupMenuItem(value: 'paste', child: Text('Paste edit settings')),
+            PopupMenuItem(value: 'preset', child: Text('Save as preset')),
             PopupMenuItem(value: 'reset', child: Text('Reset all edits')),
           ],
         ),
@@ -635,28 +641,124 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   // presets
-  Future<void> _loadPresetThumbs() async {
-    if (presetThumbs.isNotEmpty || small == null) return;
-    presetThumbs = List.filled(presets.length, null);
-    for (var i = 0; i < presets.length; i++) {
-      final t = await renderEdit(small!, Edit(Map.of(presets[i].v)));
-      if (!mounted) return;
-      setState(() => presetThumbs[i] = t);
+  List<Preset> get _plist => store.allPresets;
+
+  Future<void> _loadPresetThumbs({bool force = false}) async {
+    if (small == null) return;
+    if (!force && presetThumbs.length == _plist.length && presetThumbs.isNotEmpty) return;
+    final list = _plist;
+    final old = presetThumbs;
+    presetThumbs = List.filled(list.length, null);
+    for (final t in old) {
+      t?.dispose();
+    }
+    for (var i = 0; i < list.length; i++) {
+      try {
+        final t = await renderEdit(small!, Edit(Map.of(list[i].v)));
+        if (!mounted) {
+          t.dispose();
+          return;
+        }
+        if (i < presetThumbs.length) setState(() => presetThumbs[i] = t);
+      } catch (_) {}
     }
   }
 
   static const geoKeys = ['rot', 'flipH', 'aspect', 'straighten', 'zoom', 'distort', 'lensVig', 'cropL', 'cropT', 'cropR', 'cropB'];
 
+  Map<String, double> _lookValues() => {
+        for (final e in edit.v.entries)
+          if (Edit.isPresetKey(e.key)) e.key: e.value,
+      };
+
+  Future<String?> _askName(String title, {String initial = ''}) {
+    final c = TextEditingController(text: initial);
+    return showDialog<String>(
+      context: context,
+      builder: (d) => AlertDialog(
+        backgroundColor: C.panel,
+        title: Text(title),
+        content: TextField(
+          controller: c, autofocus: true, maxLength: 40,
+          decoration: const InputDecoration(hintText: 'Preset name'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(d, c.text.trim()), child: const Text('Save')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _saveAsPreset() async {
+    final look = _lookValues();
+    if (look.isEmpty) {
+      _snack('Make some adjustments first, then save them as a preset');
+      return;
+    }
+    final name = await _askName('Save as preset');
+    if (name == null || name.isEmpty) return;
+    await store.addPreset(name, look);
+    _snack('Preset "$name" saved');
+    if (widget.scratch) {
+      if (mounted) Navigator.pop(context);
+      return;
+    }
+    presetThumbs = [];
+    setState(() {});
+    _loadPresetThumbs(force: true);
+  }
+
+  Future<void> _deletePreset(Preset p) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        backgroundColor: C.panel,
+        title: Text('Delete "${p.name}"?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(d, true), child: const Text('Delete', style: TextStyle(color: C.danger))),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await store.removePreset(p);
+    presetThumbs = [];
+    if (mounted) setState(() {});
+    _loadPresetThumbs(force: true);
+  }
+
   Widget presetsPanel() {
-    if (presetThumbs.isEmpty) WidgetsBinding.instance.addPostFrameCallback((_) => _loadPresetThumbs());
+    final list = _plist;
+    if (presetThumbs.length != list.length) WidgetsBinding.instance.addPostFrameCallback((_) => _loadPresetThumbs());
     return ListView.builder(
       scrollDirection: Axis.horizontal,
       padding: const EdgeInsets.all(12),
-      itemCount: presets.length,
-      itemBuilder: (c, i) {
-        final p = presets[i];
+      itemCount: list.length + 1,
+      itemBuilder: (c, idx) {
+        if (idx == 0) {
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _saveAsPreset,
+            child: Container(
+              width: 92, margin: const EdgeInsets.only(right: 10),
+              child: Column(children: [
+                Container(
+                  width: 92, height: 92,
+                  decoration: BoxDecoration(borderRadius: BorderRadius.circular(6), border: Border.all(color: C.track)),
+                  child: const Icon(Icons.add, color: C.accent, size: 30),
+                ),
+                const SizedBox(height: 8),
+                const Text('Save look', maxLines: 1, style: TextStyle(fontSize: 12, color: C.accent)),
+              ]),
+            ),
+          );
+        }
+        final i = idx - 1;
+        final p = list[i];
         final th = i < presetThumbs.length ? presetThumbs[i] : null;
         return GestureDetector(
+          behavior: HitTestBehavior.opaque,
           onTap: () {
             _begin();
             final keep = {for (final k in geoKeys) if (edit.v.containsKey(k)) k: edit.v[k]!};
@@ -664,6 +766,7 @@ class _EditorPageState extends State<EditorPage> {
             _end();
             _render();
           },
+          onLongPress: p.isUser ? () => _deletePreset(p) : null,
           child: Container(
             width: 92, margin: const EdgeInsets.only(right: 10),
             child: Column(children: [
@@ -684,40 +787,78 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   // curve
+  int _cPick = -1;
+  DateTime _cLast = DateTime(2000);
+
+  static const double _cPad = 22;
+  double _cGrab = 0;
   Widget curvePanel() {
     final ys = [for (var i = 0; i < 5; i++) edit.get('curve$i')];
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        child: AspectRatio(
-          aspectRatio: 1,
-          child: LayoutBuilder(builder: (context, cons) {
-            final sz = cons.maxWidth;
-            int pick = 0;
-            return GestureDetector(
-              onDoubleTap: () {
+      child: LayoutBuilder(builder: (context, cons) {
+        final sz = math.min(math.min(cons.maxWidth, cons.maxHeight) - 2 * _cPad, 320.0);
+        int pointFor(Offset p) {
+          var best = 0;
+          var bd = 1e9;
+          for (var i = 0; i < 5; i++) {
+            final c = Offset(sz * i / 4, sz * (1 - ys[i]));
+            final d = (c - p).distance;
+            if (d < bd) {
+              bd = d;
+              best = i;
+            }
+          }
+          return best;
+        }
+
+        // Raw pointer events plus an eager recognizer: the curve keeps the drag even when the
+        // panel or the page around it could scroll.
+        return RawGestureDetector(
+          gestures: {
+            EagerGestureRecognizer: GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+              () => EagerGestureRecognizer(), (_) {}),
+          },
+          child: Listener(
+            behavior: HitTestBehavior.opaque,
+            onPointerDown: (e) {
+              if (_cPick != -1) return;
+              final now = DateTime.now();
+              if (now.difference(_cLast).inMilliseconds < 320) {
                 _begin();
                 for (var i = 0; i < 5; i++) {
                   edit.v.remove('curve$i');
                 }
                 _end();
                 _render();
-              },
-              onPanStart: (d) {
-                final x = (d.localPosition.dx / sz).clamp(0.0, 1.0);
-                pick = (x * 4).round();
-                _begin();
-              },
-              onPanUpdate: (d) {
-                final y = (1 - d.localPosition.dy / sz).clamp(0.0, 1.0);
-                _set('curve$pick', y);
-              },
-              onPanEnd: (_) => _end(),
-              child: CustomPaint(painter: CurvePainter(ys), size: Size.square(sz)),
-            );
-          }),
-        ),
-      ),
+                _cLast = DateTime(2000);
+                return;
+              }
+              _cLast = now;
+              _cPick = pointFor(e.localPosition - const Offset(_cPad, _cPad));
+              _cGrab = sz * (1 - ys[_cPick]) - (e.localPosition.dy - _cPad);
+              _begin();
+            },
+            onPointerMove: (e) {
+              if (_cPick < 0) return;
+              _set('curve$_cPick', (1 - (e.localPosition.dy - _cPad + _cGrab) / sz).clamp(0.0, 1.0));
+            },
+            onPointerUp: (_) {
+              if (_cPick < 0) return;
+              _cPick = -1;
+              _end();
+            },
+            onPointerCancel: (_) {
+              if (_cPick < 0) return;
+              _cPick = -1;
+              _end();
+            },
+            child: Padding(
+              padding: const EdgeInsets.all(_cPad),
+              child: SizedBox(width: sz, height: sz, child: CustomPaint(painter: CurvePainter(ys), size: Size.square(sz))),
+            ),
+          ),
+        );
+      }),
     );
   }
 

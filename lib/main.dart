@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,10 @@ import 'models.dart';
 import 'render.dart';
 import 'store.dart';
 import 'theme.dart';
+import 'update.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 final store = Store();
 
@@ -33,6 +38,8 @@ class LuminaApp extends StatelessWidget {
     if (q['demo'] == 'editor') {
       final idx = int.tryParse(q['photo'] ?? '0') ?? 0;
       home = EditorPage(item: store.items[idx], demoTool: q['tool'], demoPreset: q['preset']);
+    } else if (q['demo'] == 'update') {
+      home = UpdatePage(fakeLatest: q['fake']);
     } else if (q['demo'] != null) {
       home = HomeShell(initialTab: int.tryParse(q['tab'] ?? '0') ?? 0);
     }
@@ -47,6 +54,7 @@ class LuminaApp extends StatelessWidget {
 
 final Map<String, ui.Image> _thumbs = {};
 
+/// Thumbnail with the edit applied (look, crop and rotation), so edited photos show as edited.
 class Thumb extends StatefulWidget {
   final LibItem item;
   final int edge;
@@ -58,6 +66,9 @@ class Thumb extends StatefulWidget {
 class _ThumbState extends State<Thumb> {
   ui.Image? im;
   bool failed = false;
+  String? _key;
+
+  String get _k => '${widget.item.id}@${widget.edge}@${widget.item.edit.encode()}';
 
   @override
   void initState() {
@@ -65,22 +76,52 @@ class _ThumbState extends State<Thumb> {
     _go();
   }
 
+  @override
+  void didUpdateWidget(Thumb old) {
+    super.didUpdateWidget(old);
+    if (_k != _key) _go();
+  }
+
   Future<void> _go() async {
-    final key = '${widget.item.id}@${widget.edge}';
+    final key = _k;
+    _key = key;
     final c = _thumbs[key];
     if (c != null) {
       im = c;
+      failed = false;
       return;
     }
     try {
       final it = widget.item;
       final bytes = it.isAsset ? await loadAssetBytes(it.path) : await File(it.path).readAsBytes();
-      final t = await decodeBytes(bytes, maxEdge: widget.edge);
-      if (_thumbs.length > 80) _thumbs.clear();
-      _thumbs[key] = t;
-      if (mounted) setState(() => im = t);
+      final base = await decodeBytes(bytes, maxEdge: widget.edge);
+      ui.Image result = base;
+      if (!it.edit.isEmpty) {
+        final lit = await renderEdit(base, it.edit);
+        final g = Geo.of(it.edit);
+        if (g.identity) {
+          result = lit;
+        } else {
+          final o = g.outSize(lit.width.toDouble(), lit.height.toDouble());
+          final rec = ui.PictureRecorder();
+          paintGeo(ui.Canvas(rec), lit, g, o);
+          final pic = rec.endRecording();
+          result = await pic.toImage(o.width.round(), o.height.round());
+          pic.dispose();
+          lit.dispose();
+        }
+        if (!identical(result, base)) base.dispose();
+      }
+      if (_thumbs.length > 120) _thumbs.clear();
+      _thumbs[key] = result;
+      if (mounted && _key == key) {
+        setState(() {
+          im = result;
+          failed = false;
+        });
+      }
     } catch (_) {
-      if (mounted) setState(() => failed = true);
+      if (mounted && _key == key) setState(() => failed = true);
     }
   }
 
@@ -106,6 +147,19 @@ class _HomeShellState extends State<HomeShell> {
   late int tab = widget.initialTab;
   int cols = 3;
 
+  @override
+  void initState() {
+    super.initState();
+    if (!kIsWeb) {
+      quietCheck().then((v) {
+        if (v != null) {
+          store.updateAvailable = v;
+          store.refresh();
+        }
+      });
+    }
+  }
+
   Future<void> addPhotos() async {
     final picked = await ImagePicker().pickMultiImage();
     for (final x in picked) {
@@ -122,7 +176,6 @@ class _HomeShellState extends State<HomeShell> {
         appBar: AppBar(
           title: Text(titles[tab]),
           actions: [
-            if (tab == 0) IconButton(icon: const Icon(Icons.search), onPressed: () {}),
             if (tab == 0)
               IconButton(
                 icon: const Icon(Icons.grid_view),
@@ -142,11 +195,11 @@ class _HomeShellState extends State<HomeShell> {
         bottomNavigationBar: NavigationBar(
           selectedIndex: tab,
           onDestinationSelected: (i) => setState(() => tab = i),
-          destinations: const [
-            NavigationDestination(icon: Icon(Icons.photo_library_outlined), selectedIcon: Icon(Icons.photo_library), label: 'Photos'),
-            NavigationDestination(icon: Icon(Icons.collections_outlined), selectedIcon: Icon(Icons.collections), label: 'Albums'),
-            NavigationDestination(icon: Icon(Icons.auto_awesome_outlined), selectedIcon: Icon(Icons.auto_awesome), label: 'Presets'),
-            NavigationDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings), label: 'Settings'),
+          destinations: [
+            const NavigationDestination(icon: Icon(Icons.photo_library_outlined), selectedIcon: Icon(Icons.photo_library), label: 'Photos'),
+            const NavigationDestination(icon: Icon(Icons.collections_outlined), selectedIcon: Icon(Icons.collections), label: 'Albums'),
+            const NavigationDestination(icon: Icon(Icons.auto_awesome_outlined), selectedIcon: Icon(Icons.auto_awesome), label: 'Presets'),
+            NavigationDestination(icon: Badge(isLabelVisible: store.updateAvailable != null, child: const Icon(Icons.settings_outlined)), selectedIcon: const Icon(Icons.settings), label: 'Settings'),
           ],
         ),
       ),
@@ -235,30 +288,169 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget albumsTab() {
     final edited = store.items.where((i) => !i.edit.isEmpty).toList();
-    final albums = [
+    final albums = <(String, List<LibItem>)>[
       ('All photos', store.items),
       ('Edited', edited),
-      ('Recently added', store.items.take(4).toList()),
+      ('Recently added', store.items.take(6).toList()),
     ];
     return GridView.count(
       crossAxisCount: 2, padding: const EdgeInsets.all(16), mainAxisSpacing: 12, crossAxisSpacing: 12,
       childAspectRatio: 178 / (178 * 0.75 + 30),
       children: [
         for (final a in albums)
-          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Expanded(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: a.$2.isEmpty
-                    ? Container(color: C.panel, child: const Center(child: Icon(Icons.image_outlined, color: C.dis)))
-                    : SizedBox.expand(child: Thumb(a.$2.first)),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => AlbumPage(a.$1, a.$1))),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: a.$2.isEmpty
+                      ? Container(color: C.panel, child: const Center(child: Icon(Icons.image_outlined, color: C.dis)))
+                      : SizedBox.expand(child: Thumb(a.$2.first)),
+                ),
               ),
-            ),
-            const SizedBox(height: 6),
-            Text(a.$1, style: const TextStyle(fontSize: 14)),
-            Text('${a.$2.length} photos', style: const TextStyle(fontSize: 11, color: C.text2)),
-          ]),
+              const SizedBox(height: 6),
+              Text(a.$1, style: const TextStyle(fontSize: 14)),
+              Text('${a.$2.length} photos', style: const TextStyle(fontSize: 11, color: C.text2)),
+            ]),
+          ),
       ],
+    );
+  }
+
+  void _snack(String m) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+
+  Future<void> applyToPhoto(Preset p) async {
+    if (store.items.isEmpty) {
+      _snack('Add a photo first');
+      return;
+    }
+    final it = await pickItem();
+    if (it == null || !mounted) return;
+    it.edit = Edit(Map.of(p.v));
+    await store.save();
+    if (!mounted) return;
+    Navigator.push(context, MaterialPageRoute(builder: (_) => EditorPage(item: it)));
+  }
+
+  Future<void> newPreset() async {
+    if (store.items.isEmpty) {
+      _snack('Add a photo first');
+      return;
+    }
+    final it = await pickItem();
+    if (it == null || !mounted) return;
+    final scratch = LibItem('scratch', it.src, Edit());
+    Navigator.push(context, MaterialPageRoute(builder: (_) => EditorPage(item: scratch, demoTool: null, scratch: true)));
+  }
+
+  Future<void> sharePreset(Preset p) async {
+    try {
+      final dir = await getTemporaryDirectory();
+      final safe = p.name.replaceAll(RegExp(r'[^A-Za-z0-9 _-]'), '').trim();
+      final f = File('${dir.path}/${safe.isEmpty ? 'preset' : safe}.lumina');
+      await f.writeAsString(jsonEncode(p.toJson()));
+      await SharePlus.instance.share(ShareParams(files: [XFile(f.path, mimeType: 'application/octet-stream')], text: 'Lumina preset: ${p.name}'));
+    } catch (e) {
+      _snack('Could not share this preset');
+    }
+  }
+
+  Future<void> importPresets() async {
+    try {
+      final files = await FilePicker.pickFiles();
+      if (files.isEmpty) return;
+      var ok = 0, bad = 0;
+      for (final f in files) {
+        final path = f.path;
+        if (path == null) {
+          bad++;
+          continue;
+        }
+        final len = await File(path).length();
+        if (len > 100000) {
+          bad++;
+          continue;
+        }
+        final p = Preset.parseShared(await File(path).readAsString(), '${DateTime.now().microsecondsSinceEpoch}$ok');
+        if (p == null) {
+          bad++;
+        } else {
+          await store.addImported(p);
+          ok++;
+        }
+      }
+      _snack(ok > 0 ? 'Imported $ok preset${ok == 1 ? '' : 's'}${bad > 0 ? ', $bad not valid' : ''}' : 'That is not a Lumina preset file');
+    } catch (e) {
+      _snack('Could not import that file');
+    }
+  }
+
+  Future<void> renamePreset(Preset p) async {
+    final c = TextEditingController(text: p.name);
+    final n = await showDialog<String>(
+      context: context,
+      builder: (d) => AlertDialog(
+        backgroundColor: C.panel,
+        title: const Text('Rename preset'),
+        content: TextField(controller: c, autofocus: true, maxLength: 40),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(d, c.text.trim()), child: const Text('Save')),
+        ],
+      ),
+    );
+    if (n != null && n.isNotEmpty) await store.renamePreset(p, n);
+  }
+
+  Future<void> deletePreset(Preset p) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        backgroundColor: C.panel,
+        title: Text('Delete "${p.name}"?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(d, true), child: const Text('Delete', style: TextStyle(color: C.danger))),
+        ],
+      ),
+    );
+    if (ok == true) await store.removePreset(p);
+  }
+
+  Widget presetRow(Preset p) {
+    final sample = store.items.isNotEmpty ? store.items.first : null;
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: SizedBox(
+          width: 56, height: 56,
+          child: sample == null
+              ? const ColoredBox(color: C.panel)
+              : Thumb(LibItem('pv-${sample.id}', sample.src, Edit(Map.of(p.v))), edge: 120),
+        ),
+      ),
+      title: Text(p.name),
+      subtitle: Text('${p.v.length} adjustments', style: const TextStyle(fontSize: 11, color: C.text2)),
+      onTap: () => applyToPhoto(p),
+      trailing: PopupMenuButton<String>(
+        color: C.panel,
+        icon: const Icon(Icons.more_vert, color: C.text2),
+        onSelected: (v) {
+          if (v == 'apply') applyToPhoto(p);
+          if (v == 'share') sharePreset(p);
+          if (v == 'rename') renamePreset(p);
+          if (v == 'delete') deletePreset(p);
+        },
+        itemBuilder: (c) => [
+          const PopupMenuItem(value: 'apply', child: Text('Apply to a photo')),
+          const PopupMenuItem(value: 'share', child: Text('Share preset')),
+          if (p.isUser) const PopupMenuItem(value: 'rename', child: Text('Rename')),
+          if (p.isUser) const PopupMenuItem(value: 'delete', child: Text('Delete')),
+        ],
+      ),
     );
   }
 
@@ -266,23 +458,21 @@ class _HomeShellState extends State<HomeShell> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        const Text('Tap a preset, then pick a photo to apply it.', style: TextStyle(color: C.text2, fontSize: 13)),
-        const SizedBox(height: 12),
-        for (final p in presets.skip(1))
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: Text(p.name),
-            subtitle: Text('${p.v.length} adjustments', style: const TextStyle(fontSize: 11, color: C.text2)),
-            trailing: const Icon(Icons.chevron_right, color: C.dis),
-            onTap: () async {
-              final it = await pickItem();
-              if (it == null || !mounted) return;
-              it.edit = Edit(Map.of(p.v));
-              await store.save();
-              if (!mounted) return;
-              Navigator.push(context, MaterialPageRoute(builder: (_) => EditorPage(item: it)));
-            },
-          ),
+        Row(children: [
+          Expanded(child: FilledButton.icon(onPressed: newPreset, icon: const Icon(Icons.add), label: const Text('New preset'))),
+          const SizedBox(width: 12),
+          Expanded(child: OutlinedButton.icon(onPressed: importPresets, icon: const Icon(Icons.file_download_outlined), label: const Text('Import'))),
+        ]),
+        const SizedBox(height: 8),
+        const Text('Tap a preset to apply it to a photo. You can also save any edit as a preset from the editor.', style: TextStyle(color: C.text2, fontSize: 12)),
+        if (store.userPresets.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          const Text('My presets', style: TextStyle(fontSize: 13, color: C.accent, fontWeight: FontWeight.w600)),
+          for (final p in store.userPresets) presetRow(p),
+        ],
+        const SizedBox(height: 16),
+        const Text('Lumina presets', style: TextStyle(fontSize: 13, color: C.accent, fontWeight: FontWeight.w600)),
+        for (final p in presets.skip(1)) presetRow(p),
       ],
     );
   }
@@ -307,10 +497,96 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Widget settingsTab() {
-    return ListView(children: const [
-      ListTile(leading: Icon(Icons.high_quality_outlined), title: Text('Export quality'), subtitle: Text('JPEG 92, long edge up to 3000 px')),
-      ListTile(leading: Icon(Icons.folder_outlined), title: Text('Export folder'), subtitle: Text('Pictures / Lumina')),
-      ListTile(leading: Icon(Icons.info_outline), title: Text('About Lumina'), subtitle: Text('Version 0.1.0, original photo editor')),
+    return ListView(children: [
+      ListTile(
+        leading: Badge(isLabelVisible: store.updateAvailable != null, child: const Icon(Icons.system_update_outlined)),
+        title: const Text('App update'),
+        subtitle: Text(store.updateAvailable != null ? 'Version ${store.updateAvailable} is available' : 'Check for a new version'),
+        trailing: const Icon(Icons.chevron_right, color: C.dis),
+        onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const UpdatePage())),
+      ),
+      ListTile(
+        leading: const Icon(Icons.high_quality_outlined),
+        title: const Text('Export quality'),
+        subtitle: Text('JPEG ${store.quality}, long edge up to 2560 px'),
+        trailing: const Icon(Icons.chevron_right, color: C.dis),
+        onTap: () async {
+          final q = await showModalBottomSheet<int>(
+            context: context,
+            backgroundColor: C.panel,
+            builder: (c) => SafeArea(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const Padding(padding: EdgeInsets.all(16), child: Text('Export quality', style: TextStyle(fontSize: 16))),
+                for (final (v, label) in [(80, 'Smaller file (80)'), (92, 'Balanced (92)'), (100, 'Best quality (100)')])
+                  ListTile(
+                    title: Text(label),
+                    trailing: store.quality == v ? const Icon(Icons.check, color: C.accent) : null,
+                    onTap: () => Navigator.pop(c, v),
+                  ),
+              ]),
+            ),
+          );
+          if (q != null) await store.setQuality(q);
+        },
+      ),
+      ListTile(
+        leading: const Icon(Icons.folder_outlined),
+        title: const Text('Export folder'),
+        subtitle: const Text('Pictures / Lumina'),
+        onTap: () => showDialog(
+          context: context,
+          builder: (d) => AlertDialog(
+            backgroundColor: C.panel,
+            title: const Text('Export folder'),
+            content: const Text('Edited photos are saved to Pictures/Lumina in your gallery.'),
+            actions: [TextButton(onPressed: () => Navigator.pop(d), child: const Text('OK'))],
+          ),
+        ),
+      ),
+      ListTile(
+        leading: const Icon(Icons.info_outline),
+        title: const Text('About Lumina'),
+        subtitle: const Text('Original photo editor'),
+        onTap: () async {
+          final v = await currentVersion();
+          if (!mounted) return;
+          showAboutDialog(context: context, applicationName: 'Lumina', applicationVersion: v, applicationLegalese: 'An original photo editor.');
+        },
+      ),
     ]);
+  }
+}
+
+class AlbumPage extends StatelessWidget {
+  final String title, kind;
+  const AlbumPage(this.title, this.kind, {super.key});
+
+  List<LibItem> get list {
+    if (kind == 'Edited') return store.items.where((i) => !i.edit.isEmpty).toList();
+    if (kind == 'Recently added') return store.items.take(6).toList();
+    return List.of(store.items);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final l = list;
+        return Scaffold(
+          appBar: AppBar(title: Text(title)),
+          body: l.isEmpty
+              ? const Center(child: Text('No photos here yet', style: TextStyle(color: C.text2)))
+              : GridView.builder(
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
+                  itemCount: l.length,
+                  itemBuilder: (c, i) => GestureDetector(
+                    onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => EditorPage(item: l[i]))),
+                    child: Thumb(l[i]),
+                  ),
+                ),
+        );
+      },
+    );
   }
 }

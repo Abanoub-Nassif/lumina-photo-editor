@@ -8,6 +8,11 @@ import 'models.dart';
 class Store extends ChangeNotifier {
   final List<LibItem> items = [];
   late SharedPreferences _p;
+  final List<Preset> userPresets = [];
+  List<Preset> get allPresets => [...presets, ...userPresets];
+  int quality = 92;
+  void refresh() => notifyListeners();
+  String? updateAvailable;
 
   Future<void> load() async {
     _p = await SharedPreferences.getInstance();
@@ -22,7 +27,50 @@ class Store extends ChangeNotifier {
       }
       await save();
     }
+    quality = _p.getInt('quality') ?? 92;
+    final up = _p.getString('upresets');
+    if (up != null) {
+      try {
+        for (final j in jsonDecode(up) as List) {
+          userPresets.add(Preset.fromStore(Map<String, dynamic>.from(j)));
+        }
+      } catch (_) {}
+    }
     notifyListeners();
+  }
+
+  Future<void> setQuality(int q) async {
+    quality = q;
+    await _p.setInt('quality', q);
+    notifyListeners();
+  }
+
+  Future<void> _savePresets() async {
+    await _p.setString('upresets', jsonEncode(userPresets.map((e) => e.toStore()).toList()));
+    notifyListeners();
+  }
+
+  Future<Preset> addPreset(String name, Map<String, double> v) async {
+    final p = Preset(name, Map.of(v), id: DateTime.now().microsecondsSinceEpoch.toString());
+    userPresets.add(p);
+    await _savePresets();
+    return p;
+  }
+
+  Future<void> addImported(Preset p) async {
+    userPresets.add(p);
+    await _savePresets();
+  }
+
+  Future<void> removePreset(Preset p) async {
+    userPresets.removeWhere((e) => e.id == p.id);
+    await _savePresets();
+  }
+
+  Future<void> renamePreset(Preset p, String name) async {
+    final i = userPresets.indexWhere((e) => e.id == p.id);
+    if (i >= 0) userPresets[i] = Preset(name, p.v, id: p.id);
+    await _savePresets();
   }
 
   Future<void> save() async {
